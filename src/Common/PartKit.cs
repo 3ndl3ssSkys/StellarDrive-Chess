@@ -1,561 +1,674 @@
-#if MOD_GRAVES
-namespace Graves.Common
-#elif MOD_CHESS
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using FishNet;
+using HarmonyLib;
+using Items.Model;
+using Players.Interface.Model;
+using Players.Services;
+using Research.Interface.Services;
+using Research.Interface.Values;
+using Ships.Interface.Model.Parts;
+using Ships.Interface.Services;
+using Ships.Interface.Settings;
+using Ships.Parts.Common;
+using Ships.Services;
+using TMPro;
+using UI.BuildMenu;
+using UI.Interaction;
+using UnityEngine;
+using UnityEngine.Localization;
+using UnityEngine.Localization.Components;
+using UnityEngine.SceneManagement;
+
 namespace Chess.Common
-#elif MOD_PERF
-namespace PerformancePlus.Common
-#elif MOD_TWEAKS
-namespace GameTweaks.Common
-#elif MOD_HARNESS
-namespace DemoVerifyHarness.Common
-#elif MOD_MOMENTUM
-namespace Momentum.Common
-#elif MOD_CAMERAS
-namespace ExtraCameras.Common
-#elif MOD_GRAVITY
-namespace Gravity.Common
-#elif MOD_RAILS
-namespace SafetyRails.Common
-#elif MOD_SOLAR
-namespace SolarPanels.Common
-#elif MOD_STATION
-namespace StationModels.Common
-#elif MOD_VR
-namespace StellarDriveVR.Common
-#else
-namespace SDMod.Common
-#endif
 {
-    using System;
-    using System.Collections.Generic;
-    using System.Linq;
-    using System.Reflection;
-    using HarmonyLib;
-    using Items.Model;
-    using Players.Interface.Model;
-    using Ships.Interface.Model;
-    using Ships.Interface.Model.Parts;
-    using Ships.Interface.Services;
-    using Ships.Interface.Settings;
-    using Ships.Parts.Common;
-    using TMPro;
-    using UnityEngine;
-    using UnityEngine.Localization;
-    using UnityEngine.Localization.Components;
+	public static class PartKit
+	{
+		public static readonly List<PartDef> Defs = new List<PartDef>();
 
-    /// <summary>
-    /// What a new ship part is. Everything the game needs to build, save, sync,
-    /// render and interact with it comes from here.
-    /// </summary>
-    public class PartDef
-    {
-        public ushort Id;
-        public string AssetName;                 // PartSettings.name, also the prefab name
-        public string Label;                     // build menu / tooltips
-        public string Description = "";
-        public string StateClass;                // e.g. "StorageState" - picks the network/save format
-        public SnappingStyle Snap = SnappingStyle.PreciseOnFloor;
-        public float Mass = 10f;
-        public Vector3 Size = Vector3.one;       // PartSettings.size (snapping footprint)
-        public List<KeyValuePair<uint, int>> Cost = new List<KeyValuePair<uint, int>>();
-        public Vector3 BoundsCenter = new Vector3(0, 0.5f, 0);
-        public Vector3 BoundsSize = Vector3.one; // collider + destruction hardness
-        public Type VisualType = typeof(DefaultShipPartVisuals);
-        public Action<Transform> BuildVisual;    // add renderers under the Visual transform
-        public Type InteractionType;             // a PartInteraction subclass, or null for none
-        public Vector3 InteractCenter = new Vector3(0, 0.5f, 0);
-        public Vector3 InteractSize = Vector3.one;
-        public Action<GameObject> PostBuild;     // last chance to add anything to the prefab root
-        public ushort MenuAfter;                 // list it in the build menu right after this part (and nowhere else)
-        public string[] Research;                // the research that unlocks it, by name - the first of these that exists (else: whatever unlocks MenuAfter)
-        public string MenuTab;                   // with no MenuAfter: list it at the end of this build menu tab, if there is one
-        public PartSettings Settings;            // filled in once built
-        public GameObject Prefab;
-    }
+		private static readonly Dictionary<ushort, PartDef> _byId = new Dictionary<ushort, PartDef>();
 
-    /// <summary>
-    /// Registers new ship parts with the game.
-    ///
-    /// The game resolves part ids through PartSettingsProvider, which snapshots
-    /// Resources.FindObjectsOfTypeAll&lt;PartSettings&gt;() the first time each
-    /// instance is asked - and there are a dozen instances (MasterSync, the
-    /// save converter, the build tool, the thumbnail cache ...). Rather than race
-    /// them, a postfix on the snapshot itself adds our parts to every one, the
-    /// moment it is taken. The parts are built lazily at that point, because
-    /// that is also the first moment the vanilla part assets (whose materials
-    /// and fonts we borrow) are guaranteed to be loaded.
-    /// </summary>
-    public static class PartKit
-    {
-        public static readonly List<PartDef> Defs = new List<PartDef>();
-        private static readonly Dictionary<ushort, PartDef> _byId = new Dictionary<ushort, PartDef>();
-        private static GameObject _holder;
-        private static bool _patched;
-        private static FieldInfo _dictField, _costField;
+		private static GameObject _holder;
 
-        public static void Register(PartDef def)
-        {
-            Defs.Add(def);
-            _byId[def.Id] = def;
-        }
+		private static bool _patched;
 
-        public static bool IsOurs(ushort id) { return _byId.ContainsKey(id); }
-        public static PartDef Get(ushort id) { PartDef d; _byId.TryGetValue(id, out d); return d; }
-        public static bool IsOurs(PartSettings s) { return s != null && _byId.ContainsKey(s.id); }
+		private static FieldInfo _dictField;
 
-        public static void Patch(HarmonyLib.Harmony h)
-        {
-            if (_patched) return;
-            _patched = true;
-            _dictField = typeof(PartSettingsProvider).GetField("_partsDict", Refl.Any);
-            _costField = typeof(PartSettings).GetField("buildingCost", Refl.Any);
-            MethodInfo ensure = typeof(PartSettingsProvider).GetMethod("EnsureDictIsCached", Refl.Any);
-            h.Patch(ensure, postfix: new HarmonyMethod(typeof(PartKit).GetMethod(nameof(EnsurePostfix), Refl.Any)));
-            MethodInfo tab = Refl.Method(typeof(UI.BuildMenu.BuildMenu), "LoadTabPanel");
-            if (tab != null) h.Patch(tab, prefix: new HarmonyMethod(typeof(PartKit).GetMethod(nameof(MenuPrefix), Refl.Any)));
-            MethodInfo tip = Refl.Method(typeof(UI.Interaction.InteractionTooltipsActivator), "InstantiateTooltip");
-            if (tip != null) h.Patch(tip, postfix: new HarmonyMethod(typeof(PartKit).GetMethod(nameof(TooltipPostfix), Refl.Any)));
-        }
+		private static FieldInfo _costField;
 
-        // ---- adjusting vanilla parts --------------------------------------------
+		private static readonly List<KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>> _vanillaHooks = new List<KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>>();
 
-        private static readonly List<KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>> _vanillaHooks = new List<KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>>();
-        private static readonly HashSet<PartSettings> _hooked = new HashSet<PartSettings>();
+		private static readonly HashSet<PartSettings> _hooked = new HashSet<PartSettings>();
 
-        /// <summary>
-        /// Run <paramref name="modify"/> once on every vanilla part matching
-        /// <paramref name="match"/>, the first time the game snapshots its parts -
-        /// which is before any ship (and so any copy of the prefab) exists.
-        /// </summary>
-        public static void OnVanilla(Func<PartSettings, bool> match, Action<PartSettings> modify)
-        {
-            _vanillaHooks.Add(new KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>(match, modify));
-        }
+		private static readonly Dictionary<object, int> _done = new Dictionary<object, int>();
 
-        private static void RunVanillaHooks(Dictionary<ushort, PartSettings> dict)
-        {
-            if (_vanillaHooks.Count == 0) return;
-            foreach (PartSettings s in dict.Values)
-            {
-                if (s == null || _byId.ContainsKey(s.id) || _hooked.Contains(s)) continue;
-                _hooked.Add(s);
-                foreach (var h in _vanillaHooks)
-                {
-                    try { if (h.Key(s)) h.Value(s); }
-                    catch (Exception e) { Log.Once("vanilla-" + s.id, "could not adjust part " + s.fullLabel + ": " + e.Message); }
-                }
-            }
-        }
+		private static int _placeScene = -1;
 
-        // EnsureDictIsCached runs on EVERY part lookup, so the common case -
-        // a provider whose snapshot we already completed - must cost one lookup.
-        private static readonly Dictionary<object, int> _done = new Dictionary<object, int>();
+		private static float _placeUntil;
 
-        private static void EnsurePostfix(PartSettingsProvider __instance)
-        {
-            try
-            {
-                var dict = _dictField.GetValue(__instance) as Dictionary<ushort, PartSettings>;
-                if (dict == null) return;
-                int seen;
-                if (_done.TryGetValue(dict, out seen) && seen == dict.Count) return;
-                RunVanillaHooks(dict);
-                if (Defs.Count == 0) { _done[dict] = dict.Count; return; }
-                if (dict.ContainsKey(Defs[Defs.Count - 1].Id) && dict.ContainsKey(Defs[0].Id)) { _done[dict] = dict.Count; return; }
-                foreach (PartDef d in Defs)
-                {
-                    if (dict.ContainsKey(d.Id))
-                    {
-                        if (dict[d.Id] != d.Settings) Log.Once("partid-" + d.Id, "part id " + d.Id + " is already taken by '" + dict[d.Id].name + "' - " + d.Label + " not added.");
-                        continue;
-                    }
-                    PartSettings s = Build(d);
-                    if (s != null) dict[d.Id] = s;
-                }
-                _done[dict] = dict.Count;
-            }
-            catch (Exception e) { Log.Once("partkit-ensure", "PartKit: " + e); }
-        }
+		private static float _placeNext;
 
-        /// <summary>Build (once) the settings asset and prefab for a part.</summary>
-        public static PartSettings Build(PartDef d)
-        {
-            if (d.Settings != null) return d.Settings;
-            try
-            {
-                if (_holder == null)
-                {
-                    // Prefabs must stay ACTIVE: the game finds a part's visual
-                    // with GetComponentInChildren, which skips inactive objects.
-                    // They are parked far below the world and never rendered.
-                    _holder = new GameObject("SDMod_PartPrefabs_" + typeof(PartKit).Namespace);
-                    UnityEngine.Object.DontDestroyOnLoad(_holder);
-                    _holder.transform.position = new Vector3(0f, -90000f, 0f);
-                }
+		private static ResearchSettingsList[] _lists;
 
-                GameObject root = new GameObject(d.AssetName);
-                root.transform.SetParent(_holder.transform, false);
-                ShipPartBounds bounds = root.AddComponent<ShipPartBounds>();
-                bounds.center = d.BoundsCenter;
-                bounds.bounds = d.BoundsSize;
+		private static BuildMenu[] _menus;
 
-                GameObject visual = new GameObject("Visual");
-                visual.transform.SetParent(root.transform, false);
-                visual.AddComponent(d.VisualType ?? typeof(DefaultShipPartVisuals));
-                d.BuildVisual?.Invoke(visual.transform);
+		private static readonly Dictionary<LocalizedString, string> _labels = new Dictionary<LocalizedString, string>();
 
-                GameObject inter = new GameObject("Interactions");
-                inter.transform.SetParent(root.transform, false);
-                inter.AddComponent<DefaultShipPartInteractions>();
-                if (d.InteractionType != null)
-                {
-                    GameObject col = new GameObject(d.AssetName);
-                    col.layer = LayerMask.NameToLayer("Interactable");
-                    col.tag = "Interactable";   // the game's detector only looks at colliders tagged so
-                    col.transform.SetParent(inter.transform, false);
-                    BoxCollider bc = col.AddComponent<BoxCollider>();
-                    bc.center = d.InteractCenter;
-                    bc.size = d.InteractSize;
-                    col.AddComponent(d.InteractionType);
-                }
-                d.PostBuild?.Invoke(root);
+		private static PartInteractionConfig? _pickUp;
 
-                PartSettings s = ScriptableObject.CreateInstance<PartSettings>();
-                s.name = d.AssetName;
-                s.hideFlags = HideFlags.DontUnloadUnusedAsset;
-                s.id = d.Id;
-                s.fullLabel = d.Label;
-                s.description = d.Description;
-                s.internalStateClass = d.StateClass;
-                s.snappingStyle = d.Snap;
-                s.localizedDescription = new LocalizedString();
-                s.part = root;
-                s.mass = d.Mass;
-                s.size = d.Size;
-                s.thumbnailRotation = Quaternion.identity;
-                List<ItemInstance> cost = new List<ItemInstance>();
-                ItemSettings[] items = Resources.FindObjectsOfTypeAll<ItemSettings>();
-                foreach (var kv in d.Cost)
-                {
-                    ItemSettings it = items.FirstOrDefault(i => i.id == kv.Key);
-                    if (it != null) cost.Add(new ItemInstance(it, kv.Value));
-                }
-                _costField.SetValue(s, cost);
-                d.Settings = s;
-                d.Prefab = root;
-                Log.Msg("registered part " + d.Id + " '" + d.Label + "' (" + (d.StateClass ?? "stateless") + ")");
-                return s;
-            }
-            catch (Exception e)
-            {
-                Log.Error("could not build part " + d.Label + ": " + e);
-                return null;
-            }
-        }
+		private static TMP_FontAsset _font;
 
-        // ---- build menu ------------------------------------------------------
+		public static void Register(PartDef def)
+		{
+			Defs.Add(def);
+			_byId[def.Id] = def;
+		}
 
-        /// <summary>
-        /// Parts with a MenuAfter go into the build menu beside that vanilla
-        /// part, and are unlocked by whatever research unlocks it (the menu
-        /// only lists researched parts; the host does not check research when
-        /// building, so this is all a part needs).
-        /// </summary>
-        private static void MenuPrefix(UI.BuildMenu.BuildMenu __instance)
-        {
-            try { PlaceAll(); }
-            catch (Exception e) { Log.Once("partkit-menu", "PartKit build menu: " + e.Message); }
-        }
+		public static bool IsOurs(ushort id)
+		{
+			return _byId.ContainsKey(id);
+		}
 
-        // ---- research and the build menu -------------------------------------------------
+		public static PartDef Get(ushort id)
+		{
+			_byId.TryGetValue(id, out var value);
+			return value;
+		}
 
-        private static int _placeScene = -1;
-        private static float _placeUntil, _placeNext;
-        private static Research.Interface.Values.ResearchSettingsList[] _lists;
-        private static UI.BuildMenu.BuildMenu[] _menus;
+		public static bool IsOurs(PartSettings s)
+		{
+			if (s != null)
+			{
+				return _byId.ContainsKey(s.id);
+			}
+			return false;
+		}
 
-        /// <summary>
-        /// Call every frame from the mod's OnUpdate. For the first 75 seconds in a world it
-        /// keeps each part in exactly one research node (the first of PartDef.Research that
-        /// exists) and in exactly one place in the build menu (right after MenuAfter). Other
-        /// mods may shuffle parts about while a world loads - Demo Unlock All sweeps parts no
-        /// research unlocks into its "Spare Parts" node and its "Extra" tab, and makes nodes
-        /// such as "Spaceship Necessities" a moment after the world appears - so this looks
-        /// again every second rather than once, for longer than Unlock All goes on looking.
-        ///
-        /// A dedicated server has no local player, but it needs the same research tree as its
-        /// players: the host is what decides whether a part is researched, and a node a player
-        /// researches has to exist there. So with a world up on a server that has no client of
-        /// its own, the research half runs too (a server has no build menu to place in).
-        /// </summary>
-        public static void Tick()
-        {
-            if (Defs.Count == 0) return;
-            float now = Time.realtimeSinceStartup;
-            if (now < _placeNext) return;
-            _placeNext = now + 1f;
-            Players.Services.PlayersClientTracker cp = Svc.Get<Players.Services.PlayersClientTracker>();
-            bool server = (cp == null || cp.LocalPlayer == null) && IsDedicatedServerWorld();
-            if (!server && (cp == null || cp.LocalPlayer == null)) return;
-            int scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().handle;
-            if (scene != _placeScene) { _placeScene = scene; _placeUntil = now + 75f; _lists = null; _menus = null; }
-            if (now > _placeUntil) return;
-            try { if (server) PlaceResearch(); else PlaceAll(); }
-            catch (Exception e) { Log.Once("partkit-place", "PartKit research and menu placement: " + e.Message); }
-        }
+		public static void Patch(HarmonyLib.Harmony h)
+		{
+			if (!_patched)
+			{
+				_patched = true;
+				_dictField = typeof(PartSettingsProvider).GetField("_partsDict", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+				_costField = typeof(PartSettings).GetField("buildingCost", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+				MethodInfo method = typeof(PartSettingsProvider).GetMethod("EnsureDictIsCached", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+				h.Patch(method, null, new HarmonyMethod(typeof(PartKit).GetMethod("EnsurePostfix", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)));
+				MethodInfo methodInfo = Refl.Method(typeof(BuildMenu), "LoadTabPanel");
+				if (methodInfo != null)
+				{
+					h.Patch(methodInfo, new HarmonyMethod(typeof(PartKit).GetMethod("MenuPrefix", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)));
+				}
+				MethodInfo methodInfo2 = Refl.Method(typeof(InteractionTooltipsActivator), "InstantiateTooltip");
+				if (methodInfo2 != null)
+				{
+					h.Patch(methodInfo2, null, new HarmonyMethod(typeof(PartKit).GetMethod("TooltipPostfix", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)));
+				}
+			}
+		}
 
-        /// <summary>A world running on a server with no client of its own (a dedicated server).</summary>
-        public static bool IsDedicatedServerWorld()
-        {
-            try
-            {
-                return FishNet.InstanceFinder.IsServerStarted && !FishNet.InstanceFinder.IsClientStarted
-                    && Svc.Get<Ships.Services.ShipsServerTracker>() != null;
-            }
-            catch { return false; }
-        }
+		public static void OnVanilla(Func<PartSettings, bool> match, Action<PartSettings> modify)
+		{
+			_vanillaHooks.Add(new KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>>(match, modify));
+		}
 
-        /// <summary>The research node a part belongs in (null: none found).</summary>
-        public static Research.Interface.Values.ResearchSettings ResearchFor(PartDef d)
-        {
-            if (_lists == null || _lists.Length == 0) _lists = Resources.FindObjectsOfTypeAll<Research.Interface.Values.ResearchSettingsList>();
-            if (d.Research != null)
-                foreach (string name in d.Research)
-                    foreach (var list in _lists)
-                    {
-                        if (list == null || list.list == null) continue;
-                        var r = list.list.FirstOrDefault(x => x != null && x.techName == name);
-                        if (r != null) return r;
-                    }
-            if (d.MenuAfter != 0)
-                foreach (var list in _lists)
-                {
-                    if (list == null || list.list == null) continue;
-                    var r = list.list.FirstOrDefault(x => x != null && x.unlockedParts != null && x.unlockedParts.Any(p => p != null && p.id == d.MenuAfter) && !x.techName.StartsWith("Spare Parts"));
-                    if (r != null) return r;
-                }
-            return null;
-        }
+		private static void RunVanillaHooks(Dictionary<ushort, PartSettings> dict)
+		{
+			if (_vanillaHooks.Count == 0)
+			{
+				return;
+			}
+			foreach (PartSettings value in dict.Values)
+			{
+				if (value == null || _byId.ContainsKey(value.id) || _hooked.Contains(value))
+				{
+					continue;
+				}
+				_hooked.Add(value);
+				foreach (KeyValuePair<Func<PartSettings, bool>, Action<PartSettings>> vanillaHook in _vanillaHooks)
+				{
+					try
+					{
+						if (vanillaHook.Key(value))
+						{
+							vanillaHook.Value(value);
+						}
+					}
+					catch (Exception ex)
+					{
+						Log.Once("vanilla-" + value.id, "could not adjust part " + value.fullLabel + ": " + ex.Message);
+					}
+				}
+			}
+		}
 
-        public static void PlaceAll()
-        {
-            PlaceResearch();
-            if (_menus == null || _menus.Length == 0 || _menus.Any(m => m == null)) _menus = Resources.FindObjectsOfTypeAll<UI.BuildMenu.BuildMenu>();
-            foreach (var menu in _menus) PlaceInMenu(menu);
-        }
+		private static void EnsurePostfix(PartSettingsProvider __instance)
+		{
+			try
+			{
+				if (!(_dictField.GetValue(__instance) is Dictionary<ushort, PartSettings> dictionary) || (_done.TryGetValue(dictionary, out var value) && value == dictionary.Count))
+				{
+					return;
+				}
+				RunVanillaHooks(dictionary);
+				if (Defs.Count == 0)
+				{
+					_done[dictionary] = dictionary.Count;
+					return;
+				}
+				if (dictionary.ContainsKey(Defs[Defs.Count - 1].Id) && dictionary.ContainsKey(Defs[0].Id))
+				{
+					_done[dictionary] = dictionary.Count;
+					return;
+				}
+				foreach (PartDef def in Defs)
+				{
+					if (dictionary.ContainsKey(def.Id))
+					{
+						if (dictionary[def.Id] != def.Settings)
+						{
+							Log.Once("partid-" + def.Id, "part id " + def.Id + " is already taken by '" + dictionary[def.Id].name + "' - " + def.Label + " not added.");
+						}
+					}
+					else
+					{
+						PartSettings partSettings = Build(def);
+						if (partSettings != null)
+						{
+							dictionary[def.Id] = partSettings;
+						}
+					}
+				}
+				_done[dictionary] = dictionary.Count;
+			}
+			catch (Exception ex)
+			{
+				Log.Once("partkit-ensure", "PartKit: " + ex);
+			}
+		}
 
-        /// <summary>Each part into exactly one research node (the research half of PlaceAll).</summary>
-        public static void PlaceResearch()
-        {
-            if (_lists == null || _lists.Length == 0) _lists = Resources.FindObjectsOfTypeAll<Research.Interface.Values.ResearchSettingsList>();
-            foreach (PartDef d in Defs)
-            {
-                if (d.Settings == null) continue;
-                var target = ResearchFor(d);
-                if (target == null) continue;
-                foreach (var list in _lists)
-                {
-                    if (list == null || list.list == null) continue;
-                    foreach (var r in list.list)
-                        if (r != null && r != target && r.unlockedParts != null && r.unlockedParts.Contains(d.Settings))
-                            r.unlockedParts = r.unlockedParts.Where(p => p != d.Settings).ToArray();
-                }
-                if (target.unlockedParts == null) target.unlockedParts = new PartSettings[0];
-                if (!target.unlockedParts.Contains(d.Settings)) target.unlockedParts = target.unlockedParts.Concat(new[] { d.Settings }).ToArray();
-            }
-        }
+		public static PartSettings Build(PartDef d)
+		{
+			if (d.Settings != null)
+			{
+				return d.Settings;
+			}
+			try
+			{
+				if (_holder == null)
+				{
+					_holder = new GameObject("SDMod_PartPrefabs_" + typeof(PartKit).Namespace);
+					UnityEngine.Object.DontDestroyOnLoad(_holder);
+					_holder.transform.position = new Vector3(0f, -90000f, 0f);
+				}
+				GameObject gameObject = new GameObject(d.AssetName);
+				gameObject.transform.SetParent(_holder.transform, worldPositionStays: false);
+				ShipPartBounds shipPartBounds = gameObject.AddComponent<ShipPartBounds>();
+				shipPartBounds.center = d.BoundsCenter;
+				shipPartBounds.bounds = d.BoundsSize;
+				GameObject gameObject2 = new GameObject("Visual");
+				gameObject2.transform.SetParent(gameObject.transform, worldPositionStays: false);
+				gameObject2.AddComponent(d.VisualType ?? typeof(DefaultShipPartVisuals));
+				d.BuildVisual?.Invoke(gameObject2.transform);
+				GameObject gameObject3 = new GameObject("Interactions");
+				gameObject3.transform.SetParent(gameObject.transform, worldPositionStays: false);
+				gameObject3.AddComponent<DefaultShipPartInteractions>();
+				if (d.InteractionType != null)
+				{
+					GameObject gameObject4 = new GameObject(d.AssetName);
+					gameObject4.layer = LayerMask.NameToLayer("Interactable");
+					gameObject4.tag = "Interactable";
+					gameObject4.transform.SetParent(gameObject3.transform, worldPositionStays: false);
+					BoxCollider boxCollider = gameObject4.AddComponent<BoxCollider>();
+					boxCollider.center = d.InteractCenter;
+					boxCollider.size = d.InteractSize;
+					gameObject4.AddComponent(d.InteractionType);
+				}
+				d.PostBuild?.Invoke(gameObject);
+				PartSettings partSettings = ScriptableObject.CreateInstance<PartSettings>();
+				partSettings.name = d.AssetName;
+				partSettings.hideFlags = HideFlags.DontUnloadUnusedAsset;
+				partSettings.id = d.Id;
+				partSettings.fullLabel = d.Label;
+				partSettings.description = d.Description;
+				partSettings.internalStateClass = d.StateClass;
+				partSettings.snappingStyle = d.Snap;
+				partSettings.localizedDescription = new LocalizedString();
+				partSettings.part = gameObject;
+				partSettings.mass = d.Mass;
+				partSettings.size = d.Size;
+				partSettings.thumbnailRotation = Quaternion.identity;
+				List<ItemInstance> list = new List<ItemInstance>();
+				ItemSettings[] source = Resources.FindObjectsOfTypeAll<ItemSettings>();
+				foreach (KeyValuePair<uint, int> kv in d.Cost)
+				{
+					ItemSettings itemSettings = source.FirstOrDefault((ItemSettings i) => i.id == kv.Key);
+					if (itemSettings != null)
+					{
+						list.Add(new ItemInstance(itemSettings, kv.Value));
+					}
+				}
+				_costField.SetValue(partSettings, list);
+				d.Settings = partSettings;
+				d.Prefab = gameObject;
+				Log.Msg("registered part " + d.Id + " '" + d.Label + "' (" + (d.StateClass ?? "stateless") + ")");
+				return partSettings;
+			}
+			catch (Exception ex)
+			{
+				Log.Error("could not build part " + d.Label + ": " + ex);
+				return null;
+			}
+		}
 
-        private static void PlaceInMenu(UI.BuildMenu.BuildMenu menu)
-        {
-            UI.BuildMenu.BuildMenuTabConfig[] tabs = menu != null ? Refl.Get(menu, "tabsConfig") as UI.BuildMenu.BuildMenuTabConfig[] : null;
-            if (tabs == null) return;
-            foreach (PartDef d in Defs)
-            {
-                if (d.MenuAfter == 0 && d.MenuTab != null && d.Settings != null)
-                {
-                    var tab = tabs.FirstOrDefault(t => t != null && t.name == d.MenuTab);
-                    if (tab == null)
-                    {
-                        // the tab is not there yet (Demo Unlock All makes one of the same name only
-                        // when it has parts of its own for it): make it, after the game's own tabs
-                        tab = new UI.BuildMenu.BuildMenuTabConfig { name = d.MenuTab, rows = new UI.BuildMenu.BuildMenuTabConfig.BuildMenuRow[0] };
-                        tab.icon = tabs.Length > 0 && tabs[tabs.Length - 1] != null ? tabs[tabs.Length - 1].icon : null;
-                        tabs = tabs.Concat(new[] { tab }).ToArray();
-                        Refl.Set(menu, "tabsConfig", tabs);
-                    }
-                    if (tab.rows == null) tab.rows = new UI.BuildMenu.BuildMenuTabConfig.BuildMenuRow[0];
-                    // out of any other tab; into this one (eight to a row, like Unlock All's)
-                    foreach (var t in tabs)
-                        if (t != tab && t != null && t.rows != null)
-                            foreach (var row in t.rows) if (row.parts.Contains(d.Settings)) row.parts = row.parts.Where(p => p != d.Settings).ToArray();
-                    if (!tab.rows.Any(r => r.parts.Contains(d.Settings)))
-                    {
-                        var last = tab.rows.Length > 0 ? tab.rows[tab.rows.Length - 1] : null;
-                        if (last == null || last.parts.Length >= 8)
-                        {
-                            last = new UI.BuildMenu.BuildMenuTabConfig.BuildMenuRow { parts = new PartSettings[0] };
-                            tab.rows = tab.rows.Concat(new[] { last }).ToArray();
-                        }
-                        last.parts = last.parts.Concat(new[] { d.Settings }).ToArray();
-                    }
-                    continue;
-                }
-                if (d.MenuAfter == 0 || d.Settings == null) continue;
-                UI.BuildMenu.BuildMenuTabConfig.BuildMenuRow home = null;
-                foreach (var t in tabs)
-                    foreach (var row in t.rows)
-                        if (home == null && row.parts.Any(p => p != null && p.id == d.MenuAfter && p != d.Settings)) home = row;
-                if (home == null) { Log.Once("menu-" + d.Id, "no build menu row has part " + d.MenuAfter + " - " + d.Label + " is not listed."); continue; }
-                foreach (var t in tabs)
-                    foreach (var row in t.rows)
-                        if (row != home && row.parts.Contains(d.Settings)) row.parts = row.parts.Where(p => p != d.Settings).ToArray();
-                if (!home.parts.Contains(d.Settings))
-                {
-                    List<PartSettings> l = new List<PartSettings>(home.parts);
-                    l.Insert(l.FindIndex(p => p != null && p.id == d.MenuAfter) + 1, d.Settings);
-                    home.parts = l.ToArray();
-                }
-            }
-        }
+		private static void MenuPrefix(BuildMenu __instance)
+		{
+			try
+			{
+				PlaceAll();
+			}
+			catch (Exception ex)
+			{
+				Log.Once("partkit-menu", "PartKit build menu: " + ex.Message);
+			}
+		}
 
-        /// <summary>Has this world researched what unlocks the part? (True when research can't be read.)</summary>
-        public static bool IsUnlocked(PartSettings s)
-        {
-            try
-            {
-                Research.Interface.Services.IResearchProvider rp = Svc.Get<Research.Interface.Services.IResearchProvider>();
-                return rp == null || s == null || rp.IsPartUnlocked(s);
-            }
-            catch { return true; }
-        }
+		public static void Tick()
+		{
+			if (Defs.Count == 0)
+			{
+				return;
+			}
+			float realtimeSinceStartup = Time.realtimeSinceStartup;
+			if (realtimeSinceStartup < _placeNext)
+			{
+				return;
+			}
+			_placeNext = realtimeSinceStartup + 1f;
+			PlayersClientTracker playersClientTracker = Svc.Get<PlayersClientTracker>();
+			bool flag = (playersClientTracker == null || playersClientTracker.LocalPlayer == null) && IsDedicatedServerWorld();
+			if (!flag && (playersClientTracker == null || playersClientTracker.LocalPlayer == null))
+			{
+				return;
+			}
+			int num = SceneManager.GetActiveScene().handle;
+			if (num != _placeScene)
+			{
+				_placeScene = num;
+				_placeUntil = realtimeSinceStartup + 75f;
+				_lists = null;
+				_menus = null;
+			}
+			if (realtimeSinceStartup > _placeUntil)
+			{
+				return;
+			}
+			try
+			{
+				if (flag)
+				{
+					PlaceResearch();
+				}
+				else
+				{
+					PlaceAll();
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Once("partkit-place", "PartKit research and menu placement: " + ex.Message);
+			}
+		}
 
-        // ---- interaction labels ---------------------------------------------
+		public static bool IsDedicatedServerWorld()
+		{
+			try
+			{
+				return InstanceFinder.IsServerStarted && !InstanceFinder.IsClientStarted && Svc.Get<ShipsServerTracker>() != null;
+			}
+			catch
+			{
+				return false;
+			}
+		}
 
-        private static readonly Dictionary<LocalizedString, string> _labels = new Dictionary<LocalizedString, string>();
+		public static ResearchSettings ResearchFor(PartDef d)
+		{
+			if (_lists == null || _lists.Length == 0)
+			{
+				_lists = Resources.FindObjectsOfTypeAll<ResearchSettingsList>();
+			}
+			if (d.Research != null)
+			{
+				string[] research = d.Research;
+				foreach (string name in research)
+				{
+					ResearchSettingsList[] lists = _lists;
+					foreach (ResearchSettingsList researchSettingsList in lists)
+					{
+						if (!(researchSettingsList == null) && researchSettingsList.list != null)
+						{
+							ResearchSettings researchSettings = researchSettingsList.list.FirstOrDefault((ResearchSettings x) => x != null && x.techName == name);
+							if (researchSettings != null)
+							{
+								return researchSettings;
+							}
+						}
+					}
+				}
+			}
+			if (d.MenuAfter != 0)
+			{
+				ResearchSettingsList[] lists = _lists;
+				foreach (ResearchSettingsList researchSettingsList2 in lists)
+				{
+					if (researchSettingsList2 == null || researchSettingsList2.list == null)
+					{
+						continue;
+					}
+					ResearchSettings researchSettings2 = researchSettingsList2.list.FirstOrDefault((ResearchSettings x) => x != null && x.unlockedParts != null && x.unlockedParts.Any((PartSettings p) => p != null && p.id == d.MenuAfter) && !x.techName.StartsWith("Spare Parts"));
+					if (researchSettings2 != null)
+					{
+						return researchSettings2;
+					}
+				}
+			}
+			return null;
+		}
 
-        /// <summary>
-        /// A LocalizedString that shows literal text in the interaction tips.
-        /// The tip normally resolves it through a string table; the postfix
-        /// below spots ours, switches that off and writes the text instead.
-        /// </summary>
-        public static LocalizedString Label(string text)
-        {
-            foreach (var kv in _labels) if (kv.Value == text) return kv.Key;
-            LocalizedString ls = new LocalizedString();
-            _labels[ls] = text;
-            return ls;
-        }
+		public static void PlaceAll()
+		{
+			PlaceResearch();
+			if (_menus == null || _menus.Length == 0 || _menus.Any((BuildMenu m) => m == null))
+			{
+				_menus = Resources.FindObjectsOfTypeAll<BuildMenu>();
+			}
+			BuildMenu[] menus = _menus;
+			for (int num = 0; num < menus.Length; num++)
+			{
+				PlaceInMenu(menus[num]);
+			}
+		}
 
-        private static void TooltipPostfix(object __instance, LocalizedString localizedString)
-        {
-            string text;
-            if (localizedString == null || !_labels.TryGetValue(localizedString, out text)) return;
-            try
-            {
-                object canvas = Refl.Get(__instance, "_instantiatedCanvas");
-                Transform wrapper = Refl.Get(canvas, "tipsWrapper") as Transform;
-                if (wrapper == null || wrapper.childCount == 0) return;
-                Transform tip = wrapper.GetChild(wrapper.childCount - 1);
-                LocalizeStringEvent ev = tip.GetComponentInChildren<LocalizeStringEvent>();
-                if (ev != null) ev.enabled = false;
-                TMP_Text t = ev != null ? ev.GetComponent<TMP_Text>() : tip.GetComponentInChildren<TMP_Text>();
-                if (t != null) t.text = text;
-            }
-            catch (Exception e) { Log.Once("tooltip", "tooltip label: " + e.Message); }
-        }
+		public static void PlaceResearch()
+		{
+			if (_lists == null || _lists.Length == 0)
+			{
+				_lists = Resources.FindObjectsOfTypeAll<ResearchSettingsList>();
+			}
+			foreach (PartDef d in Defs)
+			{
+				if (d.Settings == null)
+				{
+					continue;
+				}
+				ResearchSettings researchSettings = ResearchFor(d);
+				if (researchSettings == null)
+				{
+					continue;
+				}
+				ResearchSettingsList[] lists = _lists;
+				foreach (ResearchSettingsList researchSettingsList in lists)
+				{
+					if (researchSettingsList == null || researchSettingsList.list == null)
+					{
+						continue;
+					}
+					foreach (ResearchSettings item in researchSettingsList.list)
+					{
+						if (item != null && item != researchSettings && item.unlockedParts != null && item.unlockedParts.Contains(d.Settings))
+						{
+							item.unlockedParts = item.unlockedParts.Where((PartSettings p) => p != d.Settings).ToArray();
+						}
+					}
+				}
+				if (researchSettings.unlockedParts == null)
+				{
+					researchSettings.unlockedParts = new PartSettings[0];
+				}
+				if (!researchSettings.unlockedParts.Contains(d.Settings))
+				{
+					researchSettings.unlockedParts = researchSettings.unlockedParts.Concat(new PartSettings[1] { d.Settings }).ToArray();
+				}
+			}
+		}
 
-        public static PartInteractionConfig Interact(string label)
-        {
-            return new PartInteractionConfig { type = InteractionType.Interact, localizedLabel = Label(label) };
-        }
+		private static void PlaceInMenu(BuildMenu menu)
+		{
+			BuildMenuTabConfig[] array = ((menu != null) ? (Refl.Get(menu, "tabsConfig") as BuildMenuTabConfig[]) : null);
+			if (array == null)
+			{
+				return;
+			}
+			foreach (PartDef d in Defs)
+			{
+				if (d.MenuAfter == 0 && d.MenuTab != null && d.Settings != null)
+				{
+					BuildMenuTabConfig buildMenuTabConfig = array.FirstOrDefault((BuildMenuTabConfig t) => t != null && t.name == d.MenuTab);
+					if (buildMenuTabConfig == null)
+					{
+						buildMenuTabConfig = new BuildMenuTabConfig
+						{
+							name = d.MenuTab,
+							rows = new BuildMenuTabConfig.BuildMenuRow[0]
+						};
+						buildMenuTabConfig.icon = ((array.Length != 0 && array[^1] != null) ? array[^1].icon : null);
+						array = array.Concat(new BuildMenuTabConfig[1] { buildMenuTabConfig }).ToArray();
+						Refl.Set(menu, "tabsConfig", array);
+					}
+					if (buildMenuTabConfig.rows == null)
+					{
+						buildMenuTabConfig.rows = new BuildMenuTabConfig.BuildMenuRow[0];
+					}
+					BuildMenuTabConfig[] array2 = array;
+					foreach (BuildMenuTabConfig buildMenuTabConfig2 in array2)
+					{
+						if (buildMenuTabConfig2 == buildMenuTabConfig || buildMenuTabConfig2 == null || buildMenuTabConfig2.rows == null)
+						{
+							continue;
+						}
+						BuildMenuTabConfig.BuildMenuRow[] rows = buildMenuTabConfig2.rows;
+						foreach (BuildMenuTabConfig.BuildMenuRow buildMenuRow in rows)
+						{
+							if (buildMenuRow.parts.Contains(d.Settings))
+							{
+								buildMenuRow.parts = buildMenuRow.parts.Where((PartSettings p) => p != d.Settings).ToArray();
+							}
+						}
+					}
+					if (!buildMenuTabConfig.rows.Any((BuildMenuTabConfig.BuildMenuRow r) => r.parts.Contains(d.Settings)))
+					{
+						BuildMenuTabConfig.BuildMenuRow buildMenuRow2 = ((buildMenuTabConfig.rows.Length != 0) ? buildMenuTabConfig.rows[buildMenuTabConfig.rows.Length - 1] : null);
+						if (buildMenuRow2 == null || buildMenuRow2.parts.Length >= 8)
+						{
+							buildMenuRow2 = new BuildMenuTabConfig.BuildMenuRow
+							{
+								parts = new PartSettings[0]
+							};
+							buildMenuTabConfig.rows = buildMenuTabConfig.rows.Concat(new BuildMenuTabConfig.BuildMenuRow[1] { buildMenuRow2 }).ToArray();
+						}
+						buildMenuRow2.parts = buildMenuRow2.parts.Concat(new PartSettings[1] { d.Settings }).ToArray();
+					}
+				}
+				else
+				{
+					if (d.MenuAfter == 0 || d.Settings == null)
+					{
+						continue;
+					}
+					BuildMenuTabConfig.BuildMenuRow buildMenuRow3 = null;
+					BuildMenuTabConfig[] array2 = array;
+					for (int num = 0; num < array2.Length; num++)
+					{
+						BuildMenuTabConfig.BuildMenuRow[] rows = array2[num].rows;
+						foreach (BuildMenuTabConfig.BuildMenuRow buildMenuRow4 in rows)
+						{
+							if (buildMenuRow3 == null && buildMenuRow4.parts.Any((PartSettings p) => p != null && p.id == d.MenuAfter && p != d.Settings))
+							{
+								buildMenuRow3 = buildMenuRow4;
+							}
+						}
+					}
+					if (buildMenuRow3 == null)
+					{
+						Log.Once("menu-" + d.Id, "no build menu row has part " + d.MenuAfter + " - " + d.Label + " is not listed.");
+						continue;
+					}
+					array2 = array;
+					for (int num = 0; num < array2.Length; num++)
+					{
+						BuildMenuTabConfig.BuildMenuRow[] rows = array2[num].rows;
+						foreach (BuildMenuTabConfig.BuildMenuRow buildMenuRow5 in rows)
+						{
+							if (buildMenuRow5 != buildMenuRow3 && buildMenuRow5.parts.Contains(d.Settings))
+							{
+								buildMenuRow5.parts = buildMenuRow5.parts.Where((PartSettings p) => p != d.Settings).ToArray();
+							}
+						}
+					}
+					if (!buildMenuRow3.parts.Contains(d.Settings))
+					{
+						List<PartSettings> list = new List<PartSettings>(buildMenuRow3.parts);
+						list.Insert(list.FindIndex((PartSettings p) => p != null && p.id == d.MenuAfter) + 1, d.Settings);
+						buildMenuRow3.parts = list.ToArray();
+					}
+				}
+			}
+		}
 
-        private static PartInteractionConfig? _pickUp;
+		public static bool IsUnlocked(PartSettings s)
+		{
+			try
+			{
+				IResearchProvider researchProvider = Svc.Get<IResearchProvider>();
+				return researchProvider == null || s == null || researchProvider.IsPartUnlocked(s);
+			}
+			catch
+			{
+				return true;
+			}
+		}
 
-        /// <summary>The game's own "pick up" (left click), label and all, copied from a vanilla part that has one.</summary>
-        public static PartInteractionConfig PickUp()
-        {
-            if (_pickUp.HasValue) return _pickUp.Value;
-            foreach (PartSettings ps in Resources.FindObjectsOfTypeAll<PartSettings>())
-            {
-                if (ps == null || ps.part == null) continue;
-                foreach (PartInteraction pi in ps.part.GetComponentsInChildren<PartInteraction>(true))
-                {
-                    // only the game's own: another mod's part asks its own copy of this, which asks ours...
-                    if (pi.GetType().Assembly != typeof(PartInteraction).Assembly || pi.Interactions == null) continue;
-                    foreach (PartInteractionConfig c in pi.Interactions)
-                        if (c.type == InteractionType.PickUp) { _pickUp = c; return c; }
-                }
-            }
-            return new PartInteractionConfig { type = InteractionType.PickUp, localizedLabel = Label("Pick up") };
-        }
+		public static LocalizedString Label(string text)
+		{
+			foreach (KeyValuePair<LocalizedString, string> label in _labels)
+			{
+				if (label.Value == text)
+				{
+					return label.Key;
+				}
+			}
+			LocalizedString localizedString = new LocalizedString();
+			_labels[localizedString] = text;
+			return localizedString;
+		}
 
-        // ---- text ------------------------------------------------------------
+		private static void TooltipPostfix(object __instance, LocalizedString localizedString)
+		{
+			if (localizedString == null || !_labels.TryGetValue(localizedString, out var value))
+			{
+				return;
+			}
+			try
+			{
+				Transform transform = Refl.Get(Refl.Get(__instance, "_instantiatedCanvas"), "tipsWrapper") as Transform;
+				if (!(transform == null) && transform.childCount != 0)
+				{
+					Transform child = transform.GetChild(transform.childCount - 1);
+					LocalizeStringEvent componentInChildren = child.GetComponentInChildren<LocalizeStringEvent>();
+					if (componentInChildren != null)
+					{
+						componentInChildren.enabled = false;
+					}
+					TMP_Text tMP_Text = ((componentInChildren != null) ? componentInChildren.GetComponent<TMP_Text>() : child.GetComponentInChildren<TMP_Text>());
+					if (tMP_Text != null)
+					{
+						tMP_Text.text = value;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Once("tooltip", "tooltip label: " + ex.Message);
+			}
+		}
 
-        private static TMP_FontAsset _font;
+		public static PartInteractionConfig Interact(string label)
+		{
+			return new PartInteractionConfig
+			{
+				type = InteractionType.Interact,
+				localizedLabel = Label(label)
+			};
+		}
 
-        /// <summary>The game's own title font (falls back to any TMP font).</summary>
-        public static TMP_FontAsset Font()
-        {
-            if (_font != null) return _font;
-            TMP_FontAsset[] all = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
-            _font = all.FirstOrDefault(f => f.name.Contains("Anta")) ?? all.FirstOrDefault(f => f.name.Contains("Mulish")) ?? all.FirstOrDefault();
-            return _font;
-        }
+		public static PartInteractionConfig PickUp()
+		{
+			if (_pickUp.HasValue)
+			{
+				return _pickUp.Value;
+			}
+			PartSettings[] array = Resources.FindObjectsOfTypeAll<PartSettings>();
+			foreach (PartSettings partSettings in array)
+			{
+				if (partSettings == null || partSettings.part == null)
+				{
+					continue;
+				}
+				PartInteraction[] componentsInChildren = partSettings.part.GetComponentsInChildren<PartInteraction>(includeInactive: true);
+				foreach (PartInteraction partInteraction in componentsInChildren)
+				{
+					if (partInteraction.GetType().Assembly != typeof(PartInteraction).Assembly || partInteraction.Interactions == null)
+					{
+						continue;
+					}
+					foreach (PartInteractionConfig interaction in partInteraction.Interactions)
+					{
+						if (interaction.type == InteractionType.PickUp)
+						{
+							_pickUp = interaction;
+							return interaction;
+						}
+					}
+				}
+			}
+			return new PartInteractionConfig
+			{
+				type = InteractionType.PickUp,
+				localizedLabel = Label("Pick up")
+			};
+		}
 
-        /// <summary>World-space text, depth tested like any other surface.</summary>
-        public static TextMeshPro Text(Transform parent, string name, Vector3 localPos, Quaternion localRot, float size, Color color, TextAlignmentOptions align = TextAlignmentOptions.Center)
-        {
-            GameObject go = new GameObject(name);
-            go.transform.SetParent(parent, false);
-            go.transform.localPosition = localPos;
-            go.transform.localRotation = localRot;
-            TextMeshPro t = go.AddComponent<TextMeshPro>();
-            TMP_FontAsset f = Font();
-            if (f != null) t.font = f;
-            t.fontSize = size;
-            t.color = color;
-            t.alignment = align;
-            t.enableWordWrapping = true;
-            t.text = "";
-            return t;
-        }
-    }
+		public static TMP_FontAsset Font()
+		{
+			if (_font != null)
+			{
+				return _font;
+			}
+			TMP_FontAsset[] source = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
+			_font = source.FirstOrDefault((TMP_FontAsset f) => f.name.Contains("Anta")) ?? source.FirstOrDefault((TMP_FontAsset f) => f.name.Contains("Mulish")) ?? source.FirstOrDefault();
+			return _font;
+		}
 
-    /// <summary>
-    /// Base for our parts' interaction colliders. The game's PartInteraction
-    /// keeps its settings in private serialized fields, which Unity will not
-    /// copy for a component type from a mod assembly - so everything here is
-    /// an override instead.
-    /// </summary>
-    public abstract class ModPartInteraction : PartInteraction
-    {
-        public PartContext Context { get { return PartContext; } }
-        public override bool IsActive { get { return true; } }
-        public override float DetectionDistance { get { return 2f; } }
-        public abstract override IReadOnlyCollection<PartInteractionConfig> Interactions { get; }
-        public abstract override bool Interact(InteractionType type);
-
-        /// <summary>The game's own pick-up request (what left click on a vanilla part sends).</summary>
-        protected bool PickUpThis()
-        {
-            try
-            {
-                var svc = Svc.Get<Managers.Interface.Services.IShipInteractionNetworkService>();
-                svc?.PickUpPart(new Managers.Interface.Model.PartInteractNetworkRequest { ShipId = PartContext.ShipId, PartId = PartContext.PartId });
-                return svc != null;
-            }
-            catch (Exception e) { Log.Warn("pick up: " + e.Message); return false; }
-        }
-
-        /// <summary>The same request the game's own interaction sends.</summary>
-        protected void StartVanillaInteraction()
-        {
-            try
-            {
-                var svc = Svc.Get<Managers.Interface.Services.IShipInteractionNetworkService>();
-                svc?.StartInteractWithPart(new Managers.Interface.Model.PartInteractNetworkRequest { ShipId = PartContext.ShipId, PartId = PartContext.PartId });
-            }
-            catch (Exception e) { Log.Warn("interact: " + e.Message); }
-        }
-    }
+		public static TextMeshPro Text(Transform parent, string name, Vector3 localPos, Quaternion localRot, float size, Color color, TextAlignmentOptions align = TextAlignmentOptions.Center)
+		{
+			GameObject gameObject = new GameObject(name);
+			gameObject.transform.SetParent(parent, worldPositionStays: false);
+			gameObject.transform.localPosition = localPos;
+			gameObject.transform.localRotation = localRot;
+			TextMeshPro textMeshPro = gameObject.AddComponent<TextMeshPro>();
+			TMP_FontAsset tMP_FontAsset = Font();
+			if (tMP_FontAsset != null)
+			{
+				textMeshPro.font = tMP_FontAsset;
+			}
+			textMeshPro.fontSize = size;
+			textMeshPro.color = color;
+			textMeshPro.alignment = align;
+			textMeshPro.enableWordWrapping = true;
+			textMeshPro.text = "";
+			return textMeshPro;
+		}
+	}
 }

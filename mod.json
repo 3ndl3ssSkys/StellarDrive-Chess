@@ -1,8 +1,21 @@
 {
-    "id": "Chess",
-    "name": "Chess",
-    "author": "EndlessSkys",
-    "version": "1.0.0",
-    "description": "Adds the game of Chess to Stellar Drive. \nSyncs the board across servers and works in multiplayer.\nOther players are required to have this mod for it to function properly.",
-    "thumbnail": "chesstable.png"
+  "id": "chess",
+  "name": "Chess",
+  "author": "EndlessSkys",
+  "version": "1.1.0",
+  "description": "# Chess sets you can build on a ship and play with the people on board.\n\n\n### Don't you always find that traveling can get slightly boring? Well, chess takes that boredom away! Long flights are no longer sit and wait, you can spend that time in a chess match with your friends!\n\n*What this mod has:*\n- A chess table, a floor board and a small one-tile board, in the build menu after the bed\n- Sit down at White's or Black's end with **F**; anyone standing elsewhere watches\n- Full rules: castling, en passant, promotion, stalemate and the fifty-move rule, with legal moves marked\n- Free play switches the rules off for a board\n- A hard jolt of the ship knocks the pieces over\n- The game is saved with the ship\n\nEvery player needs this mod, and so does the server.",
+  "thumbnail": "media/thumbnail.jpg",
+  "images": [
+    "media/screenshot-2026-09-26-084557.jpg",
+    "media/screenshot-2026-11-22-222907.jpg"
+  ],
+  "needs": [],
+  "ai": "ai-assisted",
+  "development": "active",
+  "tags": [
+    "part",
+    "board game",
+    "chess",
+    "strategy"
+  ]
 }
